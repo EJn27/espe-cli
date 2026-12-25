@@ -11,6 +11,7 @@ from icalendar import Calendar, Event
 from icalendar.prop import vCategory
 
 from .rutas import ErrorRuta, validar_ruta_local
+from .textos import preparar_texto_terminal
 
 ZONA_ECUADOR = "America/Guayaquil"
 PATRON_CODIGO_MATERIA = re.compile(r"(?:[0-9]{6}_)?[0-9]{5}")
@@ -44,6 +45,11 @@ class Vencimiento:
             for codigo in self.codigos_materia
         )
         return tuple(dict.fromkeys(nombre for nombre in nombres if nombre))
+
+
+def uid_utilizable(uid: str) -> bool:
+    """Un ID debe poder mostrarse y copiarse sin recortarlo ni sustituir caracteres."""
+    return bool(uid) and uid.isprintable() and uid == uid.strip()
 
 
 def normalizar_nombre(nombre: str) -> str:
@@ -166,8 +172,8 @@ def leer_vencimientos(
         codigos_materia = tuple(
             sorted({codigo for codigo in categorias if PATRON_CODIGO_MATERIA.fullmatch(codigo)})
         )
-        uid = str(evento.get("UID", "")).strip()
-        identificador = uid if uid.isprintable() else ""
+        uid = evento.get("UID", "")
+        identificador = str(uid) if isinstance(uid, str) else ""
         vencimientos.append(Vencimiento(dia, hora, titulo, codigos_materia, identificador))
 
     vencimientos.sort(key=lambda entrega: (entrega.dia, entrega.hora or time.min))
@@ -180,7 +186,7 @@ def consultar_vencimientos(
     try:
         return leer_vencimientos(archivo, zona)
     except (ErrorValidacionICS, ErrorRuta) as error:
-        print(error, file=sys.stderr)
+        print(preparar_texto_terminal(str(error)), file=sys.stderr)
     except OSError:
         print(
             "No se pudo leer el calendario. Revisa la ruta y los permisos.",
@@ -203,13 +209,20 @@ def imprimir_vencimientos(
         hora = entrega.hora.strftime("%H:%M") if entrega.hora is not None else "sin hora"
         nrcs = ", ".join(entrega.nrcs)
         materia_texto = f"  [NRC {nrcs}]" if nrcs else ""
-        nombres = " / ".join(entrega.nombres_materias(nombres_materias))
+        nombres = " / ".join(
+            preparar_texto_terminal(nombre)
+            for nombre in entrega.nombres_materias(nombres_materias)
+        )
         nombre_texto = f"  {nombres}" if nombres else ""
-        linea = f"{entrega.dia:%d/%m/%Y}  {hora}  {entrega.titulo}{nombre_texto}{materia_texto}"
+        titulo = preparar_texto_terminal(entrega.titulo)
+        linea = f"{entrega.dia:%d/%m/%Y}  {hora}  {titulo}{nombre_texto}{materia_texto}"
         if estados is not None:
-            estado = estados.get(entrega.uid, "sin registrar")
-            identificador = entrega.uid or "sin ID"
-            linea += f"  [Estado local: {estado} | ID: {identificador}]"
+            if uid_utilizable(entrega.uid):
+                estado = preparar_texto_terminal(estados.get(entrega.uid, "sin registrar"))
+                linea += f"  [Estado local: {estado} | ID: {entrega.uid}]"
+            else:
+                motivo = "ID no utilizable" if entrega.uid else "sin ID"
+                linea += f"  [Estado local: no disponible | {motivo}]"
         print(linea)
 
 
@@ -239,9 +252,19 @@ def mostrar_vencimientos(
 
     if pendientes:
         estados = estados or {}
-        vencimientos = [
-            entrega for entrega in vencimientos if estados.get(entrega.uid) == "pendiente"
-        ]
+        seleccionados = []
+        sin_id = 0
+        for entrega in vencimientos:
+            if not uid_utilizable(entrega.uid):
+                sin_id += 1
+            elif estados.get(entrega.uid) == "pendiente":
+                seleccionados.append(entrega)
+        if sin_id:
+            print(
+                f"Vencimientos omitidos por falta de un ID utilizable: {sin_id}",
+                file=sys.stderr,
+            )
+        vencimientos = seleccionados
 
     nombres_materias = nombres_materias or {}
     if materia is not None and PATRON_CODIGO_MATERIA.fullmatch(materia):
@@ -285,8 +308,10 @@ def mostrar_vencimientos(
     elif pendientes:
         print("No se encontraron tareas marcadas como pendientes con los filtros indicados.")
     elif materia is not None:
+        materia_visible = preparar_texto_terminal(materia)
         print(
-            f"No se encontraron vencimientos para la materia {materia} con los filtros indicados."
+            f"No se encontraron vencimientos para la materia {materia_visible} "
+            "con los filtros indicados."
         )
     elif semana:
         print("No se encontraron vencimientos para la semana actual.")

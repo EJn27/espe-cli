@@ -4,6 +4,7 @@ import webbrowser
 from importlib.metadata import version
 from pathlib import Path
 from sqlite3 import Error as ErrorSQLite
+from typing import NoReturn
 
 from .configuracion import (
     calendario_guardado,
@@ -14,8 +15,16 @@ from .configuracion import (
 from .entregas import ESTADOS, leer_estados, marcar_entrega
 from .exportacion import exportar_vencimientos
 from .tareas import mostrar_panel, mostrar_vencimientos
+from .textos import preparar_texto_terminal
 
 URL_MICAMPUS = "https://micampus.espe.edu.ec/"
+
+
+class AnalizadorCLI(argparse.ArgumentParser):
+    """Protege los diagnósticos que argparse construye con argumentos externos."""
+
+    def error(self, message: str) -> NoReturn:
+        super().error(preparar_texto_terminal(message))
 
 
 def abrir_micampus() -> int:
@@ -36,10 +45,10 @@ def usar_calendario(archivo: Path) -> int:
     try:
         ruta = guardar_calendario(archivo)
     except (OSError, ValueError) as error:
-        print(error, file=sys.stderr)
+        print(preparar_texto_terminal(str(error)), file=sys.stderr)
         return 1
 
-    print(f"Calendario guardado en la configuración: {ruta}")
+    print(f"Calendario guardado en la configuración: {preparar_texto_terminal(str(ruta))}")
     return 0
 
 
@@ -47,10 +56,10 @@ def nombrar_materia(codigo: str, nombre: str) -> int:
     try:
         guardar_nombre_materia(codigo, nombre)
     except (OSError, ValueError) as error:
-        print(error, file=sys.stderr)
+        print(preparar_texto_terminal(str(error)), file=sys.stderr)
         return 1
 
-    print(f"Nombre guardado para {codigo}: {nombre}")
+    print(f"Nombre guardado para {codigo}: {preparar_texto_terminal(nombre)}")
     return 0
 
 
@@ -81,14 +90,14 @@ def preparar_consulta(
 
 
 def principal() -> int:
-    analizador = argparse.ArgumentParser(
+    analizador = AnalizadorCLI(
         prog="espe",
         description="Asistente académico para estudiantes de la ESPE.",
     )
     analizador.add_argument(
         "--version",
         action="version",
-        version=f"ESPE-CLI {version('espe-cli')}",
+        version=f"ESPE-CLI {preparar_texto_terminal(version('espe-cli'))}",
         help="Muestra la versión instalada.",
     )
     comandos = analizador.add_subparsers(dest="comando")
@@ -121,9 +130,7 @@ def principal() -> int:
     )
     acciones_entrega = entregas.add_subparsers(required=True)
     marcar = acciones_entrega.add_parser("marcar", help="Cambia el estado local de una tarea.")
-    marcar.add_argument(
-        "id_evento", type=str.strip, metavar="ID", help="ID de espe tareas --estados."
-    )
+    marcar.add_argument("id_evento", metavar="ID", help="ID de espe tareas --estados.")
     marcar.add_argument("estado", choices=ESTADOS)
     panel = comandos.add_parser(
         "dashboard", help="Resume los vencimientos de hoy y de los seis días siguientes."

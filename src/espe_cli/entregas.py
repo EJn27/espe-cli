@@ -5,7 +5,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .configuracion import ruta_configuracion
-from .tareas import ZONA_ECUADOR, consultar_vencimientos
+from .tareas import ZONA_ECUADOR, consultar_vencimientos, uid_utilizable
+from .textos import preparar_texto_terminal
 
 ESTADOS = ("pendiente", "entregada", "sin-registrar")
 
@@ -56,11 +57,14 @@ def guardar_estado(uid: str, estado: str) -> None:
 
 
 def marcar_entrega(archivo: Path, uid: str, estado: str) -> int:
+    if not uid_utilizable(uid):
+        print("El ID no es utilizable. Consulta espe tareas --estados.", file=sys.stderr)
+        return 1
     consulta = consultar_vencimientos(archivo, ZoneInfo(ZONA_ECUADOR))
     if consulta is None:
         return 1
     vencimientos, _ = consulta
-    entrega = next((entrega for entrega in vencimientos if uid and entrega.uid == uid), None)
+    entrega = next((entrega for entrega in vencimientos if entrega.uid == uid), None)
     if entrega is None:
         print(
             "El ID no aparece en el calendario. Consulta espe tareas --estados.", file=sys.stderr
@@ -73,6 +77,7 @@ def marcar_entrega(archivo: Path, uid: str, estado: str) -> int:
         print("No se pudo actualizar el registro local de entregas.", file=sys.stderr)
         return 1
 
-    estado_visible = estado.replace("-", " ")
-    print(f"{entrega.titulo} | Estado local: {estado_visible}")
+    titulo = preparar_texto_terminal(entrega.titulo)
+    estado_visible = preparar_texto_terminal(estado.replace("-", " "))
+    print(f"{titulo} | Estado local: {estado_visible}")
     return 0

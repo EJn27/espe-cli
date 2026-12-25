@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from .rutas import ErrorRuta, validar_ruta_local
 from .tareas import ZONA_ECUADOR, Vencimiento, consultar_vencimientos, informar_omisiones
+from .textos import preparar_texto_terminal
 
 CAMPOS_CSV = ("fecha", "hora", "titulo", "materias", "nrcs", "codigos_materia")
 
@@ -93,7 +94,7 @@ def exportar_vencimientos(
         vencimientos, omitidos = consulta
         guardar_archivo_nuevo(salida, _serializar(vencimientos, nombres_materias, formato))
     except ErrorRuta as error:
-        print(error, file=sys.stderr)
+        print(preparar_texto_terminal(str(error)), file=sys.stderr)
     except FileNotFoundError:
         print("El directorio de destino no existe.", file=sys.stderr)
     except NotADirectoryError:
@@ -110,7 +111,8 @@ def exportar_vencimientos(
             file=sys.stderr,
         )
     else:
-        print(f"Vencimientos exportados: {len(vencimientos)}. Archivo: {salida.absolute()}")
+        destino = preparar_texto_terminal(str(salida.absolute()))
+        print(f"Vencimientos exportados: {len(vencimientos)}. Archivo: {destino}")
         informar_omisiones(omitidos)
         return 0
     return 1
