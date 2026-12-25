@@ -1,4 +1,5 @@
 import re
+import stat
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -6,10 +7,21 @@ from pathlib import Path
 from unicodedata import combining, normalize
 from zoneinfo import ZoneInfo
 
-from icalendar import Calendar
+from icalendar import Calendar, Event
+from icalendar.prop import vCategory
 
 ZONA_ECUADOR = "America/Guayaquil"
 PATRON_CODIGO_MATERIA = re.compile(r"(?:[0-9]{6}_)?[0-9]{5}")
+BYTES_POR_MIB = 1024 * 1024
+MAX_BYTES_ICS = 10 * BYTES_POR_MIB
+MAX_EVENTOS_ICS = 10_000
+MAX_CARACTERES_TITULO = 1_000
+MAX_CARACTERES_UID = 512
+MAX_CATEGORIAS_POR_EVENTO = 100
+
+
+class ErrorValidacionICS(ValueError):
+    """Rechazo del calendario con un mensaje seguro para mostrar en la CLI."""
 
 
 @dataclass(frozen=True)
@@ -38,20 +50,82 @@ def normalizar_nombre(nombre: str) -> str:
     return " ".join(sin_tildes.split())
 
 
-def cargar_calendario(archivo: Path) -> Calendar:
-    calendario = Calendar.from_ical(archivo.read_bytes())
+def _validar_tamano(tamano: int) -> None:
+    if tamano == 0:
+        raise ErrorValidacionICS("El archivo de calendario está vacío.")
+    if tamano > MAX_BYTES_ICS:
+        raise ErrorValidacionICS(
+            f"El calendario supera el límite de {MAX_BYTES_ICS / BYTES_POR_MIB:g} MiB "
+            f"({MAX_BYTES_ICS} bytes)."
+        )
+
+
+def _leer_ics(archivo: Path) -> bytes:
+    datos = archivo.stat()
+    if not stat.S_ISREG(datos.st_mode):
+        raise ErrorValidacionICS("El calendario debe ser un archivo regular.")
+    _validar_tamano(datos.st_size)
+
+    # El archivo puede crecer tras stat(). Un byte extra distingue el límite del exceso.
+    with archivo.open("rb") as entrada:
+        contenido = entrada.read(MAX_BYTES_ICS + 1)
+    _validar_tamano(len(contenido))
+    return contenido
+
+
+def _validar_campos(evento: Event) -> None:
+    if len(str(evento.get("SUMMARY", ""))) > MAX_CARACTERES_TITULO:
+        raise ErrorValidacionICS(
+            f"El título de un evento supera el límite de {MAX_CARACTERES_TITULO} caracteres."
+        )
+    if len(str(evento.get("UID", ""))) > MAX_CARACTERES_UID:
+        raise ErrorValidacionICS(
+            f"El UID de un evento supera el límite de {MAX_CARACTERES_UID} caracteres."
+        )
+
+    # evento.categories fusiona propiedades repetidas antes de poder medirlas.
+    grupos = evento.get("CATEGORIES", [])
+    if not isinstance(grupos, list):
+        grupos = [grupos]
+    cantidad = 0
+    for grupo in grupos:
+        if not isinstance(grupo, vCategory):
+            raise ValueError("Las categorías del evento no son válidas.")
+        cantidad += len(grupo.cats)
+        if cantidad > MAX_CATEGORIAS_POR_EVENTO:
+            raise ErrorValidacionICS(
+                f"Un evento supera el límite de {MAX_CATEGORIAS_POR_EVENTO} categorías."
+            )
+
+
+def _cargar_calendario_validado(archivo: Path) -> tuple[Calendar, list[Event]]:
+    calendario = Calendar.from_ical(_leer_ics(archivo))
     if not isinstance(calendario, Calendar):
         raise ValueError("Se esperaba un calendario completo.")
+
+    # icalendar ya construyó el calendario. Reutiliza la lista de todos los VEVENT.
+    eventos = calendario.events
+    if len(eventos) > MAX_EVENTOS_ICS:
+        raise ErrorValidacionICS(
+            f"El calendario supera el límite de {MAX_EVENTOS_ICS} eventos."
+        )
+    for evento in eventos:
+        _validar_campos(evento)
+    return calendario, eventos
+
+
+def cargar_calendario(archivo: Path) -> Calendar:
+    calendario, _ = _cargar_calendario_validado(archivo)
     return calendario
 
 
 def leer_vencimientos(
     archivo: Path, zona: ZoneInfo
 ) -> tuple[list[Vencimiento], int]:
-    calendario = cargar_calendario(archivo)
+    _, eventos = _cargar_calendario_validado(archivo)
     vencimientos = []
     omitidos = 0
-    for evento in calendario.walk("VEVENT"):
+    for evento in eventos:
         titulo = str(evento.get("SUMMARY", "")).strip()
         if not titulo.casefold().startswith("vencimiento de "):
             continue
@@ -93,9 +167,11 @@ def consultar_vencimientos(
 ) -> tuple[list[Vencimiento], int] | None:
     try:
         return leer_vencimientos(archivo, zona)
+    except ErrorValidacionICS as error:
+        print(error, file=sys.stderr)
     except OSError:
         print(
-            f"No se pudo leer el archivo. Revisa la ruta y los permisos de {archivo}",
+            "No se pudo leer el calendario. Revisa la ruta y los permisos.",
             file=sys.stderr,
         )
     except ValueError:

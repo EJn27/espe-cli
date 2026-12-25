@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .tareas import PATRON_CODIGO_MATERIA, cargar_calendario
+from .tareas import PATRON_CODIGO_MATERIA, ErrorValidacionICS, cargar_calendario
 
 
 def ruta_configuracion() -> Path:
@@ -32,8 +32,10 @@ def guardar_calendario(archivo: Path) -> Path:
     archivo = archivo.absolute()
     try:
         cargar_calendario(archivo)
+    except ErrorValidacionICS:
+        raise
     except OSError as error:
-        raise OSError(f"No se pudo leer el calendario en {archivo}") from error
+        raise OSError("No se pudo leer el calendario. Revisa la ruta y los permisos.") from error
     except ValueError as error:
         raise ValueError("El archivo no contiene un calendario .ics válido.") from error
 
