@@ -3,7 +3,6 @@ import sys
 import webbrowser
 from importlib.metadata import version
 from pathlib import Path
-from sqlite3 import Error as ErrorSQLite
 from typing import NoReturn
 
 from .configuracion import (
@@ -13,8 +12,15 @@ from .configuracion import (
     leer_nombres_materias,
 )
 from .entregas import ESTADOS, leer_estados, marcar_entrega
+from .errores import ErrorOperacion
 from .exportacion import exportar_vencimientos
-from .tareas import mostrar_panel, mostrar_vencimientos
+from .rutas import ErrorRuta
+from .tareas import (
+    PATRON_CODIGO_MATERIA,
+    ErrorValidacionICS,
+    mostrar_panel,
+    mostrar_vencimientos,
+)
 from .textos import preparar_texto_terminal
 
 URL_MICAMPUS = "https://micampus.espe.edu.ec/"
@@ -24,13 +30,17 @@ class AnalizadorCLI(argparse.ArgumentParser):
     """Protege los diagnósticos que argparse construye con argumentos externos."""
 
     def error(self, message: str) -> NoReturn:
-        super().error(preparar_texto_terminal(message))
+        # argparse puede incluir rutas y valores privados en sus propios mensajes.
+        self.error_uso(f"Argumentos no válidos. Consulta {self.prog} --help.")
+
+    def error_uso(self, mensaje: str) -> NoReturn:
+        super().error(preparar_texto_terminal(mensaje))
 
 
 def abrir_micampus() -> int:
     try:
         abierto = webbrowser.open(URL_MICAMPUS, new=2)
-    except webbrowser.Error:
+    except (webbrowser.Error, OSError):
         abierto = False
 
     if abierto:
@@ -44,52 +54,55 @@ def abrir_micampus() -> int:
 def usar_calendario(archivo: Path) -> int:
     try:
         ruta = guardar_calendario(archivo)
-    except (OSError, ValueError) as error:
-        print(preparar_texto_terminal(str(error)), file=sys.stderr)
-        return 1
+    except ErrorValidacionICS:
+        raise
+    except ValueError as error:
+        raise ErrorOperacion("Calendario no válido. Revisa el archivo .ics.") from error
 
-    print(f"Calendario guardado en la configuración: {preparar_texto_terminal(str(ruta))}")
+    print(f"Calendario guardado en la configuración: {preparar_texto_terminal(ruta.name)}")
     return 0
 
 
 def nombrar_materia(codigo: str, nombre: str) -> int:
-    try:
-        guardar_nombre_materia(codigo, nombre)
-    except (OSError, ValueError) as error:
-        print(preparar_texto_terminal(str(error)), file=sys.stderr)
-        return 1
-
+    guardar_nombre_materia(codigo, nombre)
     print(f"Nombre guardado para {codigo}: {preparar_texto_terminal(nombre)}")
     return 0
 
 
-def resolver_calendario(archivo: Path | None, analizador: argparse.ArgumentParser) -> Path:
-    try:
-        archivo = archivo or calendario_guardado()
-    except (OSError, ValueError):
-        analizador.error(
-            'No se pudo leer la configuración. Ejecuta espe calendario usar "ruta.ics".'
-        )
+def resolver_calendario(archivo: Path | None, analizador: AnalizadorCLI) -> Path:
+    archivo = archivo or calendario_guardado()
     if archivo is None:
-        analizador.error(
+        analizador.error_uso(
             'Elige un calendario con espe calendario usar "ruta.ics" o indica --archivo.'
         )
     return archivo
 
 
 def preparar_consulta(
-    archivo: Path | None, analizador: argparse.ArgumentParser
+    archivo: Path | None, analizador: AnalizadorCLI, materia: str | None = None
 ) -> tuple[Path, dict[str, str]]:
     archivo = resolver_calendario(archivo, analizador)
     try:
         nombres_materias = leer_nombres_materias()
-    except (OSError, ValueError):
-        print("No se pudieron leer los nombres guardados de las materias.", file=sys.stderr)
+    except (OSError, UnicodeDecodeError) as error:
+        mensaje = "No se pudieron leer los nombres guardados de las materias."
+        if materia and not PATRON_CODIGO_MATERIA.fullmatch(materia):
+            raise ErrorOperacion(f"{mensaje} Filtra por NRC.") from error
+        print(f"{mensaje} Se usarán los códigos.", file=sys.stderr)
         nombres_materias = {}
     return archivo, nombres_materias
 
 
 def principal() -> int:
+    """Presenta únicamente diagnósticos controlados por la aplicación."""
+    try:
+        return _ejecutar()
+    except (ErrorOperacion, ErrorRuta, ErrorValidacionICS) as error:
+        print(preparar_texto_terminal(str(error)), file=sys.stderr)
+        return 1
+
+
+def _ejecutar() -> int:
     analizador = AnalizadorCLI(
         prog="espe",
         description="Asistente académico para estudiantes de la ESPE.",
@@ -184,17 +197,15 @@ def principal() -> int:
         return marcar_entrega(archivo, argumentos.id_evento, argumentos.estado)
     if argumentos.comando == "tareas":
         if argumentos.proximos is not None and argumentos.proximos < 1:
-            tareas.error("--proximos requiere un número de días mayor que cero.")
+            tareas.error_uso("--proximos requiere un número de días mayor que cero.")
         if argumentos.materia == "":
-            tareas.error("--materia requiere un nombre, un NRC o un código con período.")
-        archivo, nombres_materias = preparar_consulta(argumentos.archivo, tareas)
+            tareas.error_uso("--materia requiere un nombre, un NRC o un código con período.")
+        archivo, nombres_materias = preparar_consulta(
+            argumentos.archivo, tareas, argumentos.materia
+        )
         estados = None
         if argumentos.estados or argumentos.pendientes:
-            try:
-                estados = leer_estados()
-            except (OSError, ErrorSQLite):
-                print("No se pudo leer el registro local de entregas.", file=sys.stderr)
-                return 1
+            estados = leer_estados()
         return mostrar_vencimientos(
             archivo,
             argumentos.semana,

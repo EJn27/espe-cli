@@ -1,13 +1,21 @@
 import csv
+import errno
 import json
+import os
 import stat
 import sys
 from io import StringIO
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
+from .errores import ErrorOperacion, retirar_incompleto
 from .rutas import ErrorRuta, validar_ruta_local
-from .tareas import ZONA_ECUADOR, Vencimiento, consultar_vencimientos, informar_omisiones
+from .tareas import (
+    ZONA_ECUADOR,
+    Vencimiento,
+    consultar_vencimientos,
+    informar_omisiones,
+    obtener_zona,
+)
 from .textos import preparar_texto_terminal
 
 CAMPOS_CSV = ("fecha", "hora", "titulo", "materias", "nrcs", "codigos_materia")
@@ -40,20 +48,26 @@ def _validar_destino(ruta: Path, formato: str) -> None:
 
 
 def guardar_archivo_nuevo(ruta: Path, contenido: bytes) -> None:
-    creado = False
+    incompleto = False
+    escrito = False
+    original = None
     try:
         # Otro proceso podría crear el destino después de la validación.
         with ruta.open("xb") as salida:
-            creado = True
+            incompleto = True
+            descriptor = salida.fileno()
+            original = os.fstat(descriptor) if isinstance(descriptor, int) else ruta.lstat()
             if salida.write(contenido) != len(contenido):
-                raise OSError("Escritura incompleta.")
-    except OSError:
-        if creado:
-            try:
-                ruta.unlink(missing_ok=True)
-            except OSError as error:
-                raise ErrorRuta("No se pudo retirar la exportación incompleta.") from error
+                raise ErrorRuta("La escritura de la exportación quedó incompleta.")
+            escrito = True
+        incompleto = False
+    except OSError as error:
+        if escrito and error.errno != errno.ENOSPC and not isinstance(error, InterruptedError):
+            raise ErrorRuta("No se pudo cerrar la exportación. Revisa el destino.") from error
         raise
+    finally:
+        if incompleto:
+            retirar_incompleto(ruta, original, "la exportación incompleta")
 
 
 def _serializar(
@@ -72,15 +86,39 @@ def _serializar(
     ]
 
     if formato == "csv":
-        texto = StringIO(newline="")
-        escritor = csv.writer(texto, delimiter=";", quoting=csv.QUOTE_ALL)
-        escritor.writerow(CAMPOS_CSV)
-        escritor.writerows(
-            [celda_csv(registro[campo]) for campo in CAMPOS_CSV] for registro in registros
-        )
-        return texto.getvalue().encode("utf-8-sig")
+        with StringIO(newline="") as texto:
+            escritor = csv.writer(texto, delimiter=";", quoting=csv.QUOTE_ALL)
+            escritor.writerow(CAMPOS_CSV)
+            escritor.writerows(
+                [celda_csv(registro[campo]) for campo in CAMPOS_CSV] for registro in registros
+            )
+            return texto.getvalue().encode("utf-8-sig")
     datos = {"zona_horaria": ZONA_ECUADOR, "vencimientos": registros}
-    return (json.dumps(datos, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    try:
+        contenido = json.dumps(datos, ensure_ascii=False, indent=2)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ErrorOperacion("No se pudieron convertir los datos a JSON.") from error
+    return (contenido + "\n").encode("utf-8")
+
+
+def _mensaje_destino(error: OSError) -> str:
+    if isinstance(error, ErrorRuta):
+        return str(error)
+    if isinstance(error, FileNotFoundError):
+        return "El directorio de destino no existe."
+    if isinstance(error, NotADirectoryError):
+        return "La ruta de destino usa un archivo como directorio."
+    if isinstance(error, IsADirectoryError):
+        return "El destino es un directorio. Indica un archivo."
+    if isinstance(error, FileExistsError):
+        return "El archivo de destino ya existe. Usa otro nombre con --salida."
+    if isinstance(error, PermissionError):
+        return "No se dispone de permisos para escribir el archivo."
+    if error.errno == errno.ENOSPC:
+        return "No hay suficiente espacio para guardar la exportación."
+    if isinstance(error, InterruptedError):
+        return "Se interrumpió la escritura de la exportación. Inténtalo de nuevo."
+    return "No se pudo completar la exportación. Revisa el destino."
 
 
 def exportar_vencimientos(
@@ -88,31 +126,25 @@ def exportar_vencimientos(
 ) -> int:
     try:
         _validar_destino(salida, formato)
-        consulta = consultar_vencimientos(archivo, ZoneInfo(ZONA_ECUADOR))
-        if consulta is None:
-            return 1
-        vencimientos, omitidos = consulta
-        guardar_archivo_nuevo(salida, _serializar(vencimientos, nombres_materias, formato))
-    except ErrorRuta as error:
-        print(preparar_texto_terminal(str(error)), file=sys.stderr)
-    except FileNotFoundError:
-        print("El directorio de destino no existe.", file=sys.stderr)
-    except NotADirectoryError:
-        print("La ruta de destino usa un archivo como directorio.", file=sys.stderr)
-    except IsADirectoryError:
-        print("El destino es un directorio. Indica un archivo.", file=sys.stderr)
-    except FileExistsError:
-        print("El archivo de destino ya existe. Usa otro nombre con --salida.", file=sys.stderr)
-    except PermissionError:
-        print("No se dispone de permisos para escribir el archivo.", file=sys.stderr)
-    except OSError:
-        print(
-            "No se pudo escribir la exportación. Revisa el destino y el espacio disponible.",
-            file=sys.stderr,
-        )
-    else:
-        destino = preparar_texto_terminal(str(salida.absolute()))
-        print(f"Vencimientos exportados: {len(vencimientos)}. Archivo: {destino}")
-        informar_omisiones(omitidos)
-        return 0
-    return 1
+    except OSError as error:
+        raise ErrorRuta(_mensaje_destino(error)) from error
+
+    consulta = consultar_vencimientos(archivo, obtener_zona())
+    if consulta is None:
+        return 1
+    vencimientos, omitidos = consulta
+    try:
+        contenido = _serializar(vencimientos, nombres_materias, formato)
+    except csv.Error as error:
+        raise ErrorOperacion("No se pudieron convertir los datos a CSV.") from error
+    except UnicodeEncodeError as error:
+        raise ErrorOperacion("No se pudo codificar la exportación en UTF-8.") from error
+    try:
+        guardar_archivo_nuevo(salida, contenido)
+    except OSError as error:
+        raise ErrorRuta(_mensaje_destino(error)) from error
+
+    destino = preparar_texto_terminal(salida.name)
+    print(f"Vencimientos exportados: {len(vencimientos)}. Archivo: {destino}")
+    informar_omisiones(omitidos)
+    return 0

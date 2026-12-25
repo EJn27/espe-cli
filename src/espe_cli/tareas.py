@@ -5,11 +5,12 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from unicodedata import combining, normalize
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from icalendar import Calendar, Event
 from icalendar.prop import vCategory
 
+from .errores import ErrorOperacion
 from .rutas import ErrorRuta, validar_ruta_local
 from .textos import preparar_texto_terminal
 
@@ -21,10 +22,21 @@ MAX_EVENTOS_ICS = 10_000
 MAX_CARACTERES_TITULO = 1_000
 MAX_CARACTERES_UID = 512
 MAX_CATEGORIAS_POR_EVENTO = 100
+DELIMITADOR_ICS = re.compile(r"^(BEGIN|END):([^\r\n]*)", re.IGNORECASE | re.MULTILINE)
 
 
 class ErrorValidacionICS(ValueError):
     """Rechazo del calendario con un mensaje seguro para mostrar en la CLI."""
+
+
+def obtener_zona() -> ZoneInfo:
+    """Exige la hora de Ecuador continental incluso si el equipo usa otra zona."""
+    try:
+        return ZoneInfo(ZONA_ECUADOR)
+    except ZoneInfoNotFoundError as error:
+        raise ErrorOperacion(
+            "No se encontró la zona horaria de Ecuador. Revisa la instalación de tzdata."
+        ) from error
 
 
 @dataclass(frozen=True)
@@ -82,11 +94,16 @@ def _leer_ics(archivo: Path) -> bytes:
         with archivo.open("rb") as entrada:
             contenido = entrada.read(MAX_BYTES_ICS + 1)
     except FileNotFoundError as error:
-        raise ErrorRuta("No se pudo leer el calendario. No se encontró el archivo.") from error
+        raise ErrorRuta(
+            "No se pudo leer el calendario. No se encontró el archivo. "
+            'Revisa la ruta o elige otro con espe calendario usar "ruta.ics".'
+        ) from error
     except NotADirectoryError as error:
         raise ErrorRuta("La ruta del calendario usa un archivo como directorio.") from error
     except PermissionError as error:
         raise ErrorRuta("No se dispone de permisos para leer el calendario.") from error
+    except OSError as error:
+        raise ErrorRuta("Falló la lectura del calendario. Comprueba el archivo.") from error
     _validar_tamano(len(contenido))
     return contenido
 
@@ -108,7 +125,7 @@ def _validar_campos(evento: Event) -> None:
     cantidad = 0
     for grupo in grupos:
         if not isinstance(grupo, vCategory):
-            raise ValueError("Las categorías del evento no son válidas.")
+            raise ErrorValidacionICS("Las categorías del calendario no son válidas.")
         cantidad += len(grupo.cats)
         if cantidad > MAX_CATEGORIAS_POR_EVENTO:
             raise ErrorValidacionICS(
@@ -116,10 +133,41 @@ def _validar_campos(evento: Event) -> None:
             )
 
 
+def _interpretar_ics(contenido: bytes) -> Calendar:
+    # icalendar puede sustituir bytes ilegibles y aceptar cierres de otro componente.
+    try:
+        texto = contenido.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ErrorValidacionICS("El calendario debe estar codificado en UTF-8.") from error
+
+    estructura = "El archivo no contiene un calendario .ics válido. Expórtalo de nuevo."
+    abiertos = []
+    for marca in DELIMITADOR_ICS.finditer(texto):
+        tipo, nombre = marca[1].upper(), marca[2].upper()
+        if tipo == "BEGIN":
+            if not nombre or (not abiertos and nombre != "VCALENDAR"):
+                raise ErrorValidacionICS(estructura)
+            if abiertos and nombre == "VCALENDAR":
+                raise ErrorValidacionICS(estructura)
+            if nombre == "VEVENT" and abiertos != ["VCALENDAR"]:
+                raise ErrorValidacionICS(estructura)
+            abiertos.append(nombre)
+        elif not abiertos or abiertos.pop() != nombre:
+            raise ErrorValidacionICS(estructura)
+    if abiertos:
+        raise ErrorValidacionICS(estructura)
+
+    try:
+        calendario = Calendar.from_ical(texto)
+    except (ValueError, TypeError, OverflowError) as error:
+        raise ErrorValidacionICS(estructura) from error
+    if not isinstance(calendario, Calendar) or calendario.errors:
+        raise ErrorValidacionICS(estructura)
+    return calendario
+
+
 def _cargar_calendario_validado(archivo: Path) -> tuple[Calendar, list[Event]]:
-    calendario = Calendar.from_ical(_leer_ics(archivo))
-    if not isinstance(calendario, Calendar):
-        raise ValueError("Se esperaba un calendario completo.")
+    calendario = _interpretar_ics(_leer_ics(archivo))
 
     # icalendar ya construyó el calendario. Reutiliza la lista de todos los VEVENT.
     eventos = calendario.events
@@ -144,21 +192,29 @@ def leer_vencimientos(
     vencimientos = []
     omitidos = 0
     for evento in eventos:
-        titulo = str(evento.get("SUMMARY", "")).strip()
+        resumen = evento.get("SUMMARY")
+        if not isinstance(resumen, str) or not resumen.strip():
+            omitidos += 1
+            continue
+        titulo = resumen.strip()
         if not titulo.casefold().startswith("vencimiento de "):
             continue
 
-        # MiCampus exporta el vencimiento como la fecha de inicio del evento.
+        # icalendar conserva errores de propiedades en VEVENT sin rechazar todo el ICS.
+        if evento.errors:
+            omitidos += 1
+            continue
         propiedad_fecha = evento.get("DTSTART")
         try:
             fecha = getattr(propiedad_fecha, "dt", None)
-        except ValueError:
-            fecha = None
+            if isinstance(fecha, datetime) and fecha.tzinfo is not None:
+                fecha = fecha.astimezone(zona)
+        except (ValueError, OverflowError):
+            omitidos += 1
+            continue
 
         if isinstance(fecha, datetime):
-            if fecha.tzinfo is not None:
-                fecha = fecha.astimezone(zona)
-            elif "TZID" in propiedad_fecha.params:
+            if fecha.tzinfo is None and "TZID" in propiedad_fecha.params:
                 omitidos += 1
                 continue
             dia, hora = fecha.date(), fecha.time()
@@ -187,16 +243,6 @@ def consultar_vencimientos(
         return leer_vencimientos(archivo, zona)
     except (ErrorValidacionICS, ErrorRuta) as error:
         print(preparar_texto_terminal(str(error)), file=sys.stderr)
-    except OSError:
-        print(
-            "No se pudo leer el calendario. Revisa la ruta y los permisos.",
-            file=sys.stderr,
-        )
-    except ValueError:
-        print(
-            "No se pudo interpretar el calendario. Exporta de nuevo el archivo .ics desde MiCampus.",
-            file=sys.stderr,
-        )
     return None
 
 
@@ -229,7 +275,8 @@ def imprimir_vencimientos(
 def informar_omisiones(omitidos: int) -> None:
     if omitidos:
         print(
-            f"Vencimientos omitidos por fecha inválida o no disponible: {omitidos}",
+            f"Eventos omitidos por datos incompletos o inválidos: {omitidos}. "
+            "Revisa el calendario.",
             file=sys.stderr,
         )
 
@@ -244,7 +291,7 @@ def mostrar_vencimientos(
     estados: dict[str, str] | None = None,
     pendientes: bool = False,
 ) -> int:
-    zona = ZoneInfo(ZONA_ECUADOR)
+    zona = obtener_zona()
     consulta = consultar_vencimientos(archivo, zona)
     if consulta is None:
         return 1
@@ -305,6 +352,8 @@ def mostrar_vencimientos(
     if vencimientos:
         print("Vencimientos de MiCampus (hora de Ecuador continental)")
         imprimir_vencimientos(vencimientos, nombres_materias, estados)
+    elif omitidos:
+        print("No hay vencimientos que mostrar entre los eventos válidos con estos filtros.")
     elif pendientes:
         print("No se encontraron tareas marcadas como pendientes con los filtros indicados.")
     elif materia is not None:
@@ -325,7 +374,7 @@ def mostrar_vencimientos(
 
 
 def mostrar_panel(archivo: Path, nombres_materias: dict[str, str]) -> int:
-    zona = ZoneInfo(ZONA_ECUADOR)
+    zona = obtener_zona()
     consulta = consultar_vencimientos(archivo, zona)
     if consulta is None:
         return 1
