@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 from icalendar import Calendar, Event
 from icalendar.prop import vCategory
 
+from .rutas import ErrorRuta, validar_ruta_local
+
 ZONA_ECUADOR = "America/Guayaquil"
 PATRON_CODIGO_MATERIA = re.compile(r"(?:[0-9]{6}_)?[0-9]{5}")
 BYTES_POR_MIB = 1024 * 1024
@@ -61,14 +63,24 @@ def _validar_tamano(tamano: int) -> None:
 
 
 def _leer_ics(archivo: Path) -> bytes:
-    datos = archivo.stat()
-    if not stat.S_ISREG(datos.st_mode):
-        raise ErrorValidacionICS("El calendario debe ser un archivo regular.")
-    _validar_tamano(datos.st_size)
+    validar_ruta_local(archivo)
+    try:
+        datos = archivo.stat()
+        if not stat.S_ISREG(datos.st_mode):
+            raise ErrorValidacionICS("El calendario debe ser un archivo regular.")
+        if archivo.suffix.lower() != ".ics":
+            raise ErrorValidacionICS("El archivo seleccionado debe tener extensión .ics.")
+        _validar_tamano(datos.st_size)
 
-    # El archivo puede crecer tras stat(). Un byte extra distingue el límite del exceso.
-    with archivo.open("rb") as entrada:
-        contenido = entrada.read(MAX_BYTES_ICS + 1)
+        # El archivo puede crecer tras stat(). Un byte extra distingue el límite del exceso.
+        with archivo.open("rb") as entrada:
+            contenido = entrada.read(MAX_BYTES_ICS + 1)
+    except FileNotFoundError as error:
+        raise ErrorRuta("No se pudo leer el calendario. No se encontró el archivo.") from error
+    except NotADirectoryError as error:
+        raise ErrorRuta("La ruta del calendario usa un archivo como directorio.") from error
+    except PermissionError as error:
+        raise ErrorRuta("No se dispone de permisos para leer el calendario.") from error
     _validar_tamano(len(contenido))
     return contenido
 
@@ -167,7 +179,7 @@ def consultar_vencimientos(
 ) -> tuple[list[Vencimiento], int] | None:
     try:
         return leer_vencimientos(archivo, zona)
-    except ErrorValidacionICS as error:
+    except (ErrorValidacionICS, ErrorRuta) as error:
         print(error, file=sys.stderr)
     except OSError:
         print(

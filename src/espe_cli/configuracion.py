@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from .rutas import ErrorRuta, validar_ruta_local
 from .tareas import PATRON_CODIGO_MATERIA, ErrorValidacionICS, cargar_calendario
 
 
@@ -12,7 +13,9 @@ def ruta_configuracion() -> Path:
         base = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
     else:
         base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
-    return Path(base) / "ESPE-CLI" / "configuracion.json"
+    ruta = Path(base) / "ESPE-CLI" / "configuracion.json"
+    validar_ruta_local(ruta)
+    return ruta
 
 
 def calendario_guardado() -> Path | None:
@@ -29,10 +32,10 @@ def calendario_guardado() -> Path | None:
 
 
 def guardar_calendario(archivo: Path) -> Path:
-    archivo = archivo.absolute()
     try:
         cargar_calendario(archivo)
-    except ErrorValidacionICS:
+        archivo = archivo.absolute()
+    except (ErrorValidacionICS, ErrorRuta):
         raise
     except OSError as error:
         raise OSError("No se pudo leer el calendario. Revisa la ruta y los permisos.") from error
@@ -56,11 +59,18 @@ def guardar_texto(destino: Path, contenido: str) -> None:
             salida.write(contenido)
         temporal.replace(destino)
         temporal = None
+    except PermissionError as error:
+        raise ErrorRuta("No se dispone de permisos para guardar la configuración.") from error
     except OSError as error:
-        raise OSError(f"No se pudo guardar la configuración en {destino}") from error
+        raise ErrorRuta("No se pudo guardar la configuración local.") from error
     finally:
         if temporal is not None:
-            temporal.unlink(missing_ok=True)
+            try:
+                temporal.unlink(missing_ok=True)
+            except OSError as error:
+                raise ErrorRuta(
+                    "No se pudo eliminar el archivo temporal de configuración."
+                ) from error
 
 
 def guardar_nombre_materia(codigo: str, nombre: str) -> None:

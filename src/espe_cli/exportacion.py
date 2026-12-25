@@ -1,11 +1,13 @@
 import csv
 import json
+import stat
 import sys
 from io import StringIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .tareas import ZONA_ECUADOR, consultar_vencimientos, informar_omisiones
+from .rutas import ErrorRuta, validar_ruta_local
+from .tareas import ZONA_ECUADOR, Vencimiento, consultar_vencimientos, informar_omisiones
 
 CAMPOS_CSV = ("fecha", "hora", "titulo", "materias", "nrcs", "codigos_materia")
 
@@ -19,25 +21,43 @@ def celda_csv(valor: str | list[str] | None) -> str:
     return texto
 
 
+def _validar_destino(ruta: Path, formato: str) -> None:
+    validar_ruta_local(ruta)
+    # lstat permite rechazar un enlace existente sin seguir su destino.
+    try:
+        modo = ruta.lstat().st_mode
+    except FileNotFoundError:
+        if not stat.S_ISDIR(ruta.parent.stat().st_mode):
+            raise NotADirectoryError
+    else:
+        if stat.S_ISDIR(modo):
+            raise IsADirectoryError
+        raise FileExistsError
+
+    if ruta.suffix.lower() != f".{formato}":
+        raise ErrorRuta(f"El destino de exportación debe tener extensión .{formato}.")
+
+
 def guardar_archivo_nuevo(ruta: Path, contenido: bytes) -> None:
     creado = False
     try:
+        # Otro proceso podría crear el destino después de la validación.
         with ruta.open("xb") as salida:
             creado = True
-            salida.write(contenido)
+            if salida.write(contenido) != len(contenido):
+                raise OSError("Escritura incompleta.")
     except OSError:
         if creado:
-            ruta.unlink(missing_ok=True)
+            try:
+                ruta.unlink(missing_ok=True)
+            except OSError as error:
+                raise ErrorRuta("No se pudo retirar la exportación incompleta.") from error
         raise
 
 
-def exportar_vencimientos(
-    archivo: Path, nombres_materias: dict[str, str], formato: str, salida: Path
-) -> int:
-    consulta = consultar_vencimientos(archivo, ZoneInfo(ZONA_ECUADOR))
-    if consulta is None:
-        return 1
-    vencimientos, omitidos = consulta
+def _serializar(
+    vencimientos: list[Vencimiento], nombres_materias: dict[str, str], formato: str
+) -> bytes:
     registros = [
         {
             "fecha": entrega.dia.isoformat(),
@@ -57,20 +77,40 @@ def exportar_vencimientos(
         escritor.writerows(
             [celda_csv(registro[campo]) for campo in CAMPOS_CSV] for registro in registros
         )
-        contenido = texto.getvalue().encode("utf-8-sig")
-    else:
-        datos = {"zona_horaria": ZONA_ECUADOR, "vencimientos": registros}
-        contenido = (json.dumps(datos, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        return texto.getvalue().encode("utf-8-sig")
+    datos = {"zona_horaria": ZONA_ECUADOR, "vencimientos": registros}
+    return (json.dumps(datos, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
+
+def exportar_vencimientos(
+    archivo: Path, nombres_materias: dict[str, str], formato: str, salida: Path
+) -> int:
     try:
-        guardar_archivo_nuevo(salida, contenido)
+        _validar_destino(salida, formato)
+        consulta = consultar_vencimientos(archivo, ZoneInfo(ZONA_ECUADOR))
+        if consulta is None:
+            return 1
+        vencimientos, omitidos = consulta
+        guardar_archivo_nuevo(salida, _serializar(vencimientos, nombres_materias, formato))
+    except ErrorRuta as error:
+        print(error, file=sys.stderr)
+    except FileNotFoundError:
+        print("El directorio de destino no existe.", file=sys.stderr)
+    except NotADirectoryError:
+        print("La ruta de destino usa un archivo como directorio.", file=sys.stderr)
+    except IsADirectoryError:
+        print("El destino es un directorio. Indica un archivo.", file=sys.stderr)
     except FileExistsError:
-        print(f"El archivo ya existe: {salida}. Elige otro nombre con --salida.", file=sys.stderr)
-        return 1
+        print("El archivo de destino ya existe. Usa otro nombre con --salida.", file=sys.stderr)
+    except PermissionError:
+        print("No se dispone de permisos para escribir el archivo.", file=sys.stderr)
     except OSError:
-        print(f"No se pudo escribir en {salida}. Revisa la ruta y los permisos.", file=sys.stderr)
-        return 1
-
-    print(f"Vencimientos exportados: {len(registros)}. Archivo: {salida.absolute()}")
-    informar_omisiones(omitidos)
-    return 0
+        print(
+            "No se pudo escribir la exportación. Revisa el destino y el espacio disponible.",
+            file=sys.stderr,
+        )
+    else:
+        print(f"Vencimientos exportados: {len(vencimientos)}. Archivo: {salida.absolute()}")
+        informar_omisiones(omitidos)
+        return 0
+    return 1
