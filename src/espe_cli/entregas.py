@@ -128,15 +128,17 @@ def marcar_entrega(archivo: Path, uid: str, estado: str) -> int:
     consulta = consultar_vencimientos(archivo, obtener_zona())
     if consulta is None:
         return 1
-    vencimientos, omitidos = consulta
-    informar_omisiones(omitidos)
-    entrega = next((entrega for entrega in vencimientos if entrega.uid == uid), None)
-    if entrega is None:
+    vencimientos, avisos = consulta
+    informar_omisiones(avisos)
+    coincidencias = [entrega for entrega in vencimientos if entrega.uid == uid]
+    if len(coincidencias) != 1 or not coincidencias[0].admite_estado:
         print(
-            "El ID no aparece en el calendario. Consulta espe tareas --estados.", file=sys.stderr
+            "El ID no identifica una sola instancia activa. Consulta espe tareas --estados.",
+            file=sys.stderr,
         )
         return 1
 
+    entrega = coincidencias[0]
     guardar_estado(uid, estado)
 
     titulo = preparar_texto_terminal(entrega.titulo)

@@ -11,6 +11,7 @@ from icalendar import Calendar, Event
 from icalendar.prop import vCategory
 
 from .errores import ErrorOperacion
+from .eventos import AvisosEventos, cantidad_fechas, eventos_vigentes
 from .rutas import ErrorRuta, validar_ruta_local
 from .textos import preparar_texto_terminal
 
@@ -46,6 +47,11 @@ class Vencimiento:
     titulo: str
     codigos_materia: tuple[str, ...]
     uid: str = ""
+    recurrente: bool = False
+
+    @property
+    def admite_estado(self) -> bool:
+        return not self.recurrente and uid_utilizable(self.uid)
 
     @property
     def nrcs(self) -> tuple[str, ...]:
@@ -175,8 +181,20 @@ def _cargar_calendario_validado(archivo: Path) -> tuple[Calendar, list[Event]]:
         raise ErrorValidacionICS(
             f"El calendario supera el límite de {MAX_EVENTOS_ICS} eventos."
         )
+    posibles = len(eventos)
+    exclusiones = 0
     for evento in eventos:
         _validar_campos(evento)
+        posibles += cantidad_fechas(evento, "RDATE")
+        exclusiones += cantidad_fechas(evento, "EXDATE")
+        if posibles > MAX_EVENTOS_ICS:
+            raise ErrorValidacionICS(
+                f"El calendario supera el límite de {MAX_EVENTOS_ICS} eventos al incluir RDATE."
+            )
+        if exclusiones > MAX_EVENTOS_ICS:
+            raise ErrorValidacionICS(
+                f"El calendario supera el límite de {MAX_EVENTOS_ICS} fechas en EXDATE."
+            )
     return calendario, eventos
 
 
@@ -185,62 +203,45 @@ def cargar_calendario(archivo: Path) -> Calendar:
     return calendario
 
 
+def _procesar_vencimientos(
+    archivo: Path, zona: ZoneInfo
+) -> tuple[list[Vencimiento], AvisosEventos]:
+    calendario, eventos = _cargar_calendario_validado(archivo)
+    avisos = AvisosEventos()
+    vencimientos = []
+    for vigente in eventos_vigentes(eventos, zona, "METHOD" in calendario, avisos):
+        evento = vigente.evento
+        titulo = evento["SUMMARY"].strip()
+        categorias = (texto.strip() for texto in evento.categories)
+        codigos = {codigo for codigo in categorias if PATRON_CODIGO_MATERIA.fullmatch(codigo)}
+        codigos_materia = tuple(sorted(codigos))
+        uid = str(evento.get("UID", ""))
+        for fecha in vigente.fechas:
+            if isinstance(fecha, datetime):
+                dia, hora = fecha.date(), fecha.time()
+            else:
+                dia, hora = fecha, None
+            vencimientos.append(
+                Vencimiento(dia, hora, titulo, codigos_materia, uid, vigente.recurrente)
+            )
+
+    vencimientos.sort(key=lambda entrega: (entrega.dia, entrega.hora or time.min))
+    return vencimientos, avisos
+
+
 def leer_vencimientos(
     archivo: Path, zona: ZoneInfo
 ) -> tuple[list[Vencimiento], int]:
-    _, eventos = _cargar_calendario_validado(archivo)
-    vencimientos = []
-    omitidos = 0
-    for evento in eventos:
-        resumen = evento.get("SUMMARY")
-        if not isinstance(resumen, str) or not resumen.strip():
-            omitidos += 1
-            continue
-        titulo = resumen.strip()
-        if not titulo.casefold().startswith("vencimiento de "):
-            continue
-
-        # icalendar conserva errores de propiedades en VEVENT sin rechazar todo el ICS.
-        if evento.errors:
-            omitidos += 1
-            continue
-        propiedad_fecha = evento.get("DTSTART")
-        try:
-            fecha = getattr(propiedad_fecha, "dt", None)
-            if isinstance(fecha, datetime) and fecha.tzinfo is not None:
-                fecha = fecha.astimezone(zona)
-        except (ValueError, OverflowError):
-            omitidos += 1
-            continue
-
-        if isinstance(fecha, datetime):
-            if fecha.tzinfo is None and "TZID" in propiedad_fecha.params:
-                omitidos += 1
-                continue
-            dia, hora = fecha.date(), fecha.time()
-        elif isinstance(fecha, date):
-            dia, hora = fecha, None
-        else:
-            omitidos += 1
-            continue
-
-        categorias = (texto.strip() for texto in evento.categories)
-        codigos_materia = tuple(
-            sorted({codigo for codigo in categorias if PATRON_CODIGO_MATERIA.fullmatch(codigo)})
-        )
-        uid = evento.get("UID", "")
-        identificador = str(uid) if isinstance(uid, str) else ""
-        vencimientos.append(Vencimiento(dia, hora, titulo, codigos_materia, identificador))
-
-    vencimientos.sort(key=lambda entrega: (entrega.dia, entrega.hora or time.min))
-    return vencimientos, omitidos
+    """Conserva el recuento de eventos inválidos de la interfaz original."""
+    vencimientos, avisos = _procesar_vencimientos(archivo, zona)
+    return vencimientos, avisos.invalidos + avisos.fechas_invalidas
 
 
 def consultar_vencimientos(
     archivo: Path, zona: ZoneInfo
-) -> tuple[list[Vencimiento], int] | None:
+) -> tuple[list[Vencimiento], AvisosEventos] | None:
     try:
-        return leer_vencimientos(archivo, zona)
+        return _procesar_vencimientos(archivo, zona)
     except (ErrorValidacionICS, ErrorRuta) as error:
         print(preparar_texto_terminal(str(error)), file=sys.stderr)
     return None
@@ -263,20 +264,37 @@ def imprimir_vencimientos(
         titulo = preparar_texto_terminal(entrega.titulo)
         linea = f"{entrega.dia:%d/%m/%Y}  {hora}  {titulo}{nombre_texto}{materia_texto}"
         if estados is not None:
-            if uid_utilizable(entrega.uid):
+            if entrega.admite_estado:
                 estado = preparar_texto_terminal(estados.get(entrega.uid, "sin registrar"))
                 linea += f"  [Estado local: {estado} | ID: {entrega.uid}]"
+            elif entrega.recurrente:
+                linea += "  [Estado local: no disponible | ID de serie]"
             else:
                 motivo = "ID no utilizable" if entrega.uid else "sin ID"
                 linea += f"  [Estado local: no disponible | {motivo}]"
         print(linea)
 
 
-def informar_omisiones(omitidos: int) -> None:
+def informar_omisiones(avisos: AvisosEventos) -> None:
+    omitidos = avisos.invalidos + avisos.fechas_invalidas
     if omitidos:
+        mensaje = f"Eventos omitidos por datos incompletos o inválidos: {omitidos}."
+        if avisos.fechas_invalidas:
+            mensaje += f" Fechas inválidas o ausentes: {avisos.fechas_invalidas}."
+        print(f"{mensaje} Revisa el calendario.", file=sys.stderr)
+    for cantidad, motivo in (
+        (avisos.cancelados, "Eventos cancelados"),
+        (avisos.duplicados, "Duplicados descartados"),
+        (avisos.anteriores, "Revisiones antiguas descartadas"),
+        (avisos.excluidos, "Fechas excluidas"),
+        (avisos.ambiguos, "Eventos ambiguos omitidos"),
+    ):
+        if cantidad:
+            print(f"{motivo}: {cantidad}.", file=sys.stderr)
+    if avisos.series_incompletas:
         print(
-            f"Eventos omitidos por datos incompletos o inválidos: {omitidos}. "
-            "Revisa el calendario.",
+            f"Series recurrentes incompletas: {avisos.series_incompletas}. "
+            "Solo se muestran fechas explícitas verificables. No se expanden reglas RRULE.",
             file=sys.stderr,
         )
 
@@ -295,14 +313,14 @@ def mostrar_vencimientos(
     consulta = consultar_vencimientos(archivo, zona)
     if consulta is None:
         return 1
-    vencimientos, omitidos = consulta
+    vencimientos, avisos = consulta
 
+    sin_id = 0
     if pendientes:
         estados = estados or {}
         seleccionados = []
-        sin_id = 0
         for entrega in vencimientos:
-            if not uid_utilizable(entrega.uid):
+            if not entrega.admite_estado:
                 sin_id += 1
             elif estados.get(entrega.uid) == "pendiente":
                 seleccionados.append(entrega)
@@ -352,7 +370,7 @@ def mostrar_vencimientos(
     if vencimientos:
         print("Vencimientos de MiCampus (hora de Ecuador continental)")
         imprimir_vencimientos(vencimientos, nombres_materias, estados)
-    elif omitidos:
+    elif avisos.incompleto or sin_id:
         print("No hay vencimientos que mostrar entre los eventos válidos con estos filtros.")
     elif pendientes:
         print("No se encontraron tareas marcadas como pendientes con los filtros indicados.")
@@ -369,7 +387,7 @@ def mostrar_vencimientos(
     else:
         print("No se encontraron vencimientos en el archivo.")
 
-    informar_omisiones(omitidos)
+    informar_omisiones(avisos)
     return 0
 
 
@@ -378,7 +396,7 @@ def mostrar_panel(archivo: Path, nombres_materias: dict[str, str]) -> int:
     consulta = consultar_vencimientos(archivo, zona)
     if consulta is None:
         return 1
-    vencimientos, omitidos = consulta
+    vencimientos, avisos = consulta
 
     hoy = datetime.now(zona).date()
     manana = hoy + timedelta(days=1)
@@ -395,7 +413,9 @@ def mostrar_panel(archivo: Path, nombres_materias: dict[str, str]) -> int:
         print(f"\n{titulo} ({len(entregas)})")
         if entregas:
             imprimir_vencimientos(entregas, nombres_materias)
+        elif avisos.incompleto:
+            print("Sin vencimientos entre los eventos válidos de este período.")
         else:
             print("Sin vencimientos en el calendario exportado.")
-    informar_omisiones(omitidos)
+    informar_omisiones(avisos)
     return 0

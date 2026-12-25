@@ -132,7 +132,7 @@ def exportar_vencimientos(
     consulta = consultar_vencimientos(archivo, obtener_zona())
     if consulta is None:
         return 1
-    vencimientos, omitidos = consulta
+    vencimientos, avisos = consulta
     try:
         contenido = _serializar(vencimientos, nombres_materias, formato)
     except csv.Error as error:
@@ -146,5 +146,5 @@ def exportar_vencimientos(
 
     destino = preparar_texto_terminal(salida.name)
     print(f"Vencimientos exportados: {len(vencimientos)}. Archivo: {destino}")
-    informar_omisiones(omitidos)
+    informar_omisiones(avisos)
     return 0
