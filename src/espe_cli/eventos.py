@@ -259,8 +259,8 @@ def _serie(
                 yield EventoVigente(base, list(fechas), True)
 
     for original, revisiones in instancias.items():
-        if original in exclusiones:
-            continue
+        # EXDATE ya quitó la fecha de la serie. RECURRENCE-ID identifica
+        # la instancia original incluso cuando la revisión cambia su inicio.
         vigente = _vigente(revisiones, con_metodo, avisos)
         if vigente is None:
             continue
@@ -268,11 +268,15 @@ def _serie(
             incompleta = True
             continue
         inicio = _inicio(vigente, zona, avisos)
-        if inicio is not None:
-            if _compatibles(original, inicio):
-                yield EventoVigente(vigente, [inicio], True)
-            else:
-                avisos.fechas_invalidas += 1
+        if inicio is None:
+            continue
+        if not _compatibles(original, inicio):
+            avisos.fechas_invalidas += 1
+        elif inicio == original and original in exclusiones:
+            # ESPE-CLI no reactiva una fecha excluida sin un traslado inequívoco.
+            avisos.ambiguos += 1
+        else:
+            yield EventoVigente(vigente, [inicio], True)
     if incompleta:
         avisos.series_incompletas += 1
 

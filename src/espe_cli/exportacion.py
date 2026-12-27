@@ -3,7 +3,6 @@ import errno
 import json
 import os
 import stat
-import sys
 from io import StringIO
 from pathlib import Path
 

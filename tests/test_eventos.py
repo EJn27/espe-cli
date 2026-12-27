@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -72,6 +72,13 @@ class PruebasEventos(unittest.TestCase):
         resultado = tareas.consultar_vencimientos(self.archivo, self.zona)
         self.assertIsNotNone(resultado)
         return resultado
+
+    def leer_exportacion(self, formato):
+        ruta = self.base / f"vencimientos.{formato}"
+        with ruta.open(encoding="utf-8-sig", newline="") as archivo:
+            if formato == "csv":
+                return list(csv.DictReader(archivo, delimiter=";"))
+            return json.load(archivo)["vencimientos"]
 
     def test_estados_y_actividades_distintas_con_igual_titulo_y_fecha(self):
         self.escribir(
@@ -266,6 +273,101 @@ class PruebasEventos(unittest.TestCase):
         self.assertEqual([a.dia.day for a in actividades], [17, 20])
         self.assertEqual(avisos.cancelados, 1)
 
+    def test_exdate_conserva_el_traslado_vigente_sin_duplicar_la_instancia(self):
+        base = evento(
+            "RDATE;VALUE=DATE:20270111,20270118", "EXDATE;VALUE=DATE:20270111",
+            fecha="20270104",
+        )
+        original = "RECURRENCE-ID;VALUE=DATE:20270111"
+        antigua = evento(original, "SEQUENCE:1", fecha="20270112")
+        for dia in (9, 13):
+            nueva = evento(original, "SEQUENCE:2", fecha=f"202701{dia:02d}")
+            for orden in ((antigua, nueva), (nueva, antigua)):
+                with self.subTest(dia=dia, nueva_primera=orden[0] == nueva):
+                    self.escribir(base, *orden, nueva)
+                    actividades, avisos = self.consultar()
+                    self.assertEqual(
+                        [a.dia for a in actividades], [date(2027, 1, d) for d in (4, dia, 18)]
+                    )
+                    self.assertTrue(all(a.hora is None for a in actividades))
+                    self.assertEqual(avisos.excluidos, 1)
+                    self.assertEqual((avisos.anteriores, avisos.duplicados), (1, 1))
+                    self.assertFalse(avisos.incompleto)
+
+    def test_exdate_no_oculta_cancelaciones_ni_contradicciones(self):
+        base = evento("RDATE;VALUE=DATE:20261216", "EXDATE;VALUE=DATE:20261216")
+        original = "RECURRENCE-ID;VALUE=DATE:20261216"
+        traslado = evento(original, "SEQUENCE:1", fecha="20261217")
+        baja = cancelacion(original, "SEQUENCE:2")
+        conflicto = evento(original, "SEQUENCE:1", fecha="20261218")
+        for revisiones, aviso in (
+            ((baja,), "Eventos cancelados: 1"),
+            ((traslado, baja), "Eventos cancelados: 1"),
+            ((baja, traslado), "Eventos cancelados: 1"),
+            ((traslado, conflicto), "Eventos ambiguos omitidos: 1"),
+            ((evento(original, fecha="20261216"),), "Eventos ambiguos omitidos: 1"),
+        ):
+            with self.subTest(revisiones=revisiones):
+                self.escribir(base, *revisiones)
+                salida, avisos = self.ejecutar("tareas")
+                self.assertEqual(salida.count("Vencimiento de"), 1)
+                self.assertIn("15/12/2026", salida)
+                self.assertIn(aviso, avisos)
+
+    def test_traslado_con_exdate_equivalente_en_utc_y_ecuador(self):
+        self.escribir(
+            evento(
+                "DTSTART;TZID=America/Guayaquil:20270104T230000",
+                "RRULE:FREQ=WEEKLY", "EXDATE:20270112T040000Z", fecha=None,
+            ),
+            evento(
+                "RECURRENCE-ID;TZID=America/Guayaquil:20270111T230000",
+                "DTSTART:20270114T040000Z", fecha=None,
+            ),
+        )
+        actividades, avisos = self.consultar()
+        self.assertEqual(
+            [(a.dia, a.hora) for a in actividades],
+            [(date(2027, 1, d), time(23)) for d in (4, 13)],
+        )
+        self.assertEqual((avisos.excluidos, avisos.series_incompletas), (1, 1))
+
+    def test_traslado_con_exdate_coincide_en_consultas_y_exportaciones(self):
+        hoy = datetime.now(self.zona).date()
+        original = hoy + timedelta(days=1)
+        destino = hoy + timedelta(days=2)
+        self.escribir(
+            evento(
+                f"RDATE;VALUE=DATE:{original:%Y%m%d}", f"EXDATE;VALUE=DATE:{original:%Y%m%d}",
+                fecha=hoy.strftime("%Y%m%d"),
+            ),
+            evento(
+                f"RECURRENCE-ID;VALUE=DATE:{original:%Y%m%d}",
+                fecha=destino.strftime("%Y%m%d"), titulo="Traslado",
+            ),
+        )
+        for comando in ("tareas", "dashboard"):
+            with self.subTest(comando=comando):
+                salida, avisos = self.ejecutar(comando)
+                self.assertIn("Fechas excluidas: 1", avisos)
+                self.assertEqual(salida.count("Vencimiento de"), 2)
+                self.assertIn(f"{destino:%d/%m/%Y}  sin hora  Vencimiento de Traslado", salida)
+                self.assertNotIn(f"{original:%d/%m/%Y}  sin hora", salida)
+        for formato in ("csv", "json"):
+            with self.subTest(formato=formato):
+                _, avisos = self.ejecutar("exportar", "--formato", formato)
+                self.assertIn("Fechas excluidas: 1", avisos)
+                filas = self.leer_exportacion(formato)
+                self.assertEqual(
+                    [fila["fecha"] for fila in filas], [hoy.isoformat(), destino.isoformat()]
+                )
+                self.assertEqual(filas[1]["titulo"], "Vencimiento de Traslado")
+
+        # Los dos VEVENT y la RDATE cuentan antes de resolver exclusiones.
+        with patch.object(tareas, "MAX_EVENTOS_ICS", 2):
+            _, avisos = self.ejecutar("tareas", codigo=1)
+            self.assertIn("límite de 2 eventos", avisos)
+
     def test_una_excepcion_ambigua_no_recupera_la_fecha_original(self):
         original = "RECURRENCE-ID;VALUE=DATE:20261215"
         self.escribir(
@@ -344,11 +446,7 @@ class PruebasEventos(unittest.TestCase):
             with self.subTest(formato=formato):
                 _, avisos = self.ejecutar("exportar", "--formato", formato)
                 self.assertIn("cancelados: 1", avisos)
-                with Path(f"vencimientos.{formato}").open(encoding="utf-8-sig") as archivo:
-                    if formato == "csv":
-                        filas = list(csv.DictReader(archivo, delimiter=";"))
-                    else:
-                        filas = json.load(archivo)["vencimientos"]
+                filas = self.leer_exportacion(formato)
                 self.assertEqual([f["titulo"] for f in filas], ["Vencimiento de Vigente"])
                 self.assertEqual(
                     set(filas[0]),

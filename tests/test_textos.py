@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from icalendar import Calendar, Event
 
-from espe_cli import cli, configuracion, entregas, tareas
+from espe_cli import cli, configuracion, entregas, exportacion, tareas
 from espe_cli.textos import preparar_texto_terminal
 
 TITULO = "Vencimiento de Análisis\n\t\x1b[31mparte ñ\x1b[0m \u202efinal"
@@ -213,6 +213,107 @@ class PruebasPresentacionCLI(unittest.TestCase):
                     fila = next(csv.DictReader(archivo, delimiter=";"))
                 self.assertEqual(fila["materias"], "'" + nombre)
             self.assertEqual(fila["titulo"], TITULO)
+
+    def test_json_conserva_el_titulo_interpretado_y_la_terminal_lo_prepara(self):
+        configuracion.guardar_nombre_materia(CODIGO, "Álgebra")
+        casos = (
+            ("Vencimiento de Informe  ", "Vencimiento de Informe"),
+            ("  Vencimiento de Diseño", "Vencimiento de Diseño"),
+            ("Vencimiento de A   y   B", "Vencimiento de A   y   B"),
+            ("  Vencimiento de π ≥ 3 · ñ ü 日本語  ", "Vencimiento de π ≥ 3 · ñ ü 日本語"),
+            ("  " + TITULO + "\t  ", TITULO_VISIBLE),
+        )
+        for indice, (titulo, visible) in enumerate(casos):
+            with self.subTest(titulo=titulo):
+                self.escribir((UID, titulo))
+                original = self.archivo.read_bytes()
+                interpretado = str(Calendar.from_ical(original).events[0]["SUMMARY"])
+                self.assertEqual(interpretado, titulo)
+                salida = self.ejecutar(
+                    "tareas", "--archivo", self.archivo, "--materia", "algebra", "--estados"
+                )
+                self.assertEqual(len(salida.splitlines()), 2)
+                self.assertIn(f"sin hora  {visible}  Álgebra", salida)
+                self.assertIn(f"ID: {UID}]", salida)
+                ruta = self.base / f"texto-{indice}.json"
+                self.ejecutar(
+                    "exportar", "--formato", "json", "--archivo", self.archivo,
+                    "--salida", ruta,
+                )
+                datos = json.loads(ruta.read_text(encoding="utf-8"))
+                self.assertEqual(datos["vencimientos"][0]["titulo"], interpretado)
+                self.assertEqual(self.archivo.read_bytes(), original)
+
+    def test_prefijos_csv_en_celdas_y_archivos(self):
+        titulo = 'Vencimiento de Diseño; "parte A"'
+        self.escribir((UID, titulo))
+        prefijos = ("=", "+", "-", "@", "＝", "＋", "－", "＠", "\t", "\r", "\n", "  +")
+        for indice, prefijo in enumerate(prefijos):
+            with self.subTest(prefijo=prefijo):
+                nombre = prefijo + "1+2"
+                esperado = "'" + nombre
+                self.assertEqual(exportacion.celda_csv(nombre), esperado)
+                self.assertEqual(exportacion.celda_csv([nombre]), esperado)
+                ruta = self.base / f"datos-{indice}.csv"
+                # Inyectar el valor ya leído permite probar incluso controles que
+                # la configuración rechaza al guardar un nombre de materia.
+                with patch.object(cli, "leer_nombres_materias", return_value={CODIGO: nombre}):
+                    self.ejecutar(
+                        "exportar", "--formato", "csv", "--archivo", self.archivo,
+                        "--salida", ruta,
+                    )
+                with ruta.open(encoding="utf-8-sig", newline="") as archivo:
+                    (fila,) = csv.DictReader(archivo, delimiter=";")
+                self.assertEqual(fila["materias"], esperado)
+                self.assertEqual(fila["titulo"], titulo)
+                self.assertEqual(fila["hora"], "")
+
+    def test_celdas_csv_normales_listas_y_valores_vacios(self):
+        for valor, esperado in (
+            (None, ""), ("", ""), ([], ""), ("  Diseño ñ  ", "  Diseño ñ  "),
+            (['A; "B"', "Álgebra"], 'A; "B" | Álgebra'),
+            (["=1+2", "Cálculo"], "'=1+2 | Cálculo"),
+            (["Cálculo", "+1"], "Cálculo | +1"),
+        ):
+            with self.subTest(valor=valor):
+                self.assertEqual(exportacion.celda_csv(valor), esperado)
+
+    def test_separador_preserva_ids_con_guion_en_el_registro(self):
+        ids = (UID, "-prueba", "--doble", "--help", "--archivo")
+        self.escribir(*[(uid, "Vencimiento de Prueba") for uid in ids])
+        for uid in ids:
+            with self.subTest(uid=uid):
+                separador = ("--",) if uid.startswith("-") else ()
+                self.ejecutar(
+                    "entrega", "marcar", "--archivo", self.archivo,
+                    *separador, uid, "pendiente",
+                )
+        self.assertEqual(entregas.leer_estados(), dict.fromkeys(ids, "pendiente"))
+        estados = self.ejecutar("tareas", "--archivo", self.archivo, "--estados")
+        for uid in ids:
+            self.assertIn(f"pendiente | ID: {uid}]", estados)
+        self.ejecutar(
+            "entrega", "marcar", "--archivo", self.archivo, "--", "-prueba\n", "entregada",
+            codigo=1, aviso="ID no es utilizable",
+        )
+        self.assertEqual(entregas.leer_estados(), dict.fromkeys(ids, "pendiente"))
+
+    def test_ayuda_de_marcar_explica_el_separador(self):
+        salida, errores = StringIO(), StringIO()
+        with (
+            patch.object(sys, "argv", ["espe", "entrega", "marcar", "--help"]),
+            redirect_stdout(salida),
+            redirect_stderr(errores),
+            self.assertRaises(SystemExit) as fin,
+        ):
+            cli.principal()
+        self.assertEqual(fin.exception.code, 0)
+        self.assertEqual(errores.getvalue(), "")
+        ayuda = " ".join(salida.getvalue().split())
+        self.assertIn("--archivo", ayuda)
+        self.assertIn("guion", ayuda)
+        self.assertIn("-- -tarea pendiente", ayuda)
+        self.assertFalse(entregas.ruta_registro().exists())
 
     def test_argumentos_invalidos_no_inyectan_lineas_en_el_error(self):
         errores = StringIO()

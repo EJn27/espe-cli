@@ -142,7 +142,15 @@ def _ejecutar() -> int:
         "entrega", help="Registra el estado de una tarea en este equipo."
     )
     acciones_entrega = entregas.add_subparsers(required=True)
-    marcar = acciones_entrega.add_parser("marcar", help="Cambia el estado local de una tarea.")
+    marcar = acciones_entrega.add_parser(
+        "marcar",
+        help="Cambia el estado local de una tarea.",
+        epilog=(
+            "Si el ID empieza por guion, escribe -- antes del ID. "
+            "Coloca la opción --archivo antes del separador. "
+            "Por ejemplo, espe entrega marcar --archivo clase.ics -- -tarea pendiente"
+        ),
+    )
     marcar.add_argument("id_evento", metavar="ID", help="ID de espe tareas --estados.")
     marcar.add_argument("estado", choices=ESTADOS)
     panel = comandos.add_parser(

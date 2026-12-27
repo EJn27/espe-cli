@@ -211,7 +211,7 @@ def _procesar_vencimientos(
     vencimientos = []
     for vigente in eventos_vigentes(eventos, zona, "METHOD" in calendario, avisos):
         evento = vigente.evento
-        titulo = evento["SUMMARY"].strip()
+        titulo = str(evento["SUMMARY"])
         categorias = (texto.strip() for texto in evento.categories)
         codigos = {codigo for codigo in categorias if PATRON_CODIGO_MATERIA.fullmatch(codigo)}
         codigos_materia = tuple(sorted(codigos))
